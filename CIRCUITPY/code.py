@@ -1,9 +1,9 @@
-"""Radon mitigation FAN OPERATION monitor, v2.1.
+"""Radon mitigation FAN OPERATION monitor, v2.2.
 
 Hardware: Pico W + MPRLS pipe sensor + BME280 room sensor + buzzer.
 CircuitPython: target 9.1.1, using the user's original .mpy libraries.
 
-The local alarm NEVER requires Wi-Fi. No Adafruit IO, MQTT, or HTTPS.
+The local alarm NEVER requires Wi-Fi. No Adafruit IO or MQTT. Optional HTTPS notifications are best effort.
 The web server is meant ONLY for a trusted private LAN.
 
 LIMITATION: calculated suction depends on two absolute sensors, their
@@ -25,6 +25,10 @@ import wifi
 from adafruit_httpserver import GET, POST, Request, Response, Server
 from monitor import (Monitor, ConfigError, FAULT, LOW_SUCTION, STARTUP,
                      validate, valid_pressure, calculate_suction)
+
+from unifi_notify import Notifier
+
+NOTIFIER = None
 
 SETTINGS_PATH = "/settings.json"
 BACKUP_PATH = "/settings.backup.json"
@@ -68,16 +72,17 @@ hr{{border:0;border-top:1px solid #dde2e7}}button{{padding:.7em 1em}}small{{colo
 </style></head><body><main><h1>Radon Fan Monitor</h1>
 <h2>{state}</h2><p>{meaning}</p><hr>
 <h2>{suction_water} inH2O</h2><p>Live offset-corrected suction: {suction} hPa</p>
-<dl><dt>Rolling average suction</dt><dd>{average} hPa</dd>
-<dt>Minimum suction</dt><dd>{threshold} hPa</dd>
-<dt>Recovery suction</dt><dd>{recovery} hPa</dd>
-<dt>Calibrated baseline suction</dt><dd>{baseline} hPa</dd>
+<dl><dt>Rolling average suction</dt><dd>{average} inH2O</dd>
+<dt>Minimum suction</dt><dd>{threshold} inH2O</dd>
+<dt>Recovery suction</dt><dd>{recovery} inH2O</dd>
+<dt>Calibrated baseline suction</dt><dd>{baseline} inH2O</dd>
 <dt>Zero offset (BME - MPRLS)</dt><dd>{offset} hPa</dd>
 <dt>BME280 room pressure</dt><dd>{ambient} hPa</dd>
 <dt>MPRLS pipe pressure</dt><dd>{pipe} hPa</dd>
 <dt>Room temperature</dt><dd>{temperature} C</dd>
 <dt>Room humidity</dt><dd>{humidity} %</dd>
 <dt>Last paired pressure reading</dt><dd>{sample_age} seconds ago</dd>
+<dt>UniFi notification</dt><dd>{unifi}</dd>
 <dt>Wi-Fi</dt><dd>{wifi_status}</dd>
 <dt>IP address</dt><dd>{ip}</dd>
 <dt>Uptime</dt><dd>{uptime} seconds</dd>
@@ -316,7 +321,10 @@ def status_data(now):
         "free_heap_bytes": heap,
         "minimum_observed_free_heap_bytes": FREE_HEAP_LOW_WATER,
         "reset_reason": BOOT_RESET_REASON,
-        "firmware": "radon-fan-monitor-2.1",
+        "firmware": "radon-fan-monitor-2.2",
+        "unifi_enabled": NOTIFIER.enabled,
+        "unifi_last_result": NOTIFIER.last_result,
+        "unifi_pending_events": len(NOTIFIER.queue),
         "measurement_type": "offset_corrected_suction_from_two_absolute_sensors",
         "room_temperature_c": ROOM_TEMP_C,
         "room_humidity_percent": ROOM_HUMIDITY_PCT,
@@ -355,9 +363,9 @@ def build_server():
                 state=safe_text(state), meaning=safe_text(meaning),
                 suction=fmt(d["last_suction_hpa"]),
                 suction_water="--" if d["last_suction_hpa"] is None else round(d["last_suction_hpa"] / 2.49089, 2),
-                average=fmt(d["rolling_average_suction_hpa"]),
-                threshold=fmt(d["minimum_suction_hpa"]), recovery=fmt(d["recovery_suction_hpa"]),
-                baseline=fmt(d["baseline_suction_hpa"]), offset=fmt(d["sensor_offset_hpa"]),
+                average=fmt(d["rolling_average_suction_inh2o"]),
+                threshold=fmt(d["minimum_suction_inh2o"]), recovery=fmt(d["recovery_suction_inh2o"]),
+                baseline=fmt(d["baseline_suction_inh2o"]), offset=fmt(d["sensor_offset_hpa"]),
                 ambient=fmt(d["last_ambient_hpa"]), pipe=fmt(d["last_pipe_hpa"]),
                 temperature=fmt(d["room_temperature_c"]), humidity=fmt(d["room_humidity_percent"]),
                 sample_age=fmt(d["seconds_since_valid_reading"]),
@@ -365,7 +373,7 @@ def build_server():
                 ip=fmt(d["ip_address"]), uptime=d["uptime_seconds"], faults=d["total_failed_samples"],
                 acknowledged=str(d["alarm_acknowledged"]), reset_reason=safe_text(d["reset_reason"]),
                 heap=d["free_heap_bytes"], heap_low=d["minimum_observed_free_heap_bytes"],
-                ack_button=ack)
+                unifi=safe_text(d["unifi_last_result"]), ack_button=ack)
             return Response(request, body, content_type="text/html")
 
         @srv.route("/status.json", GET)
@@ -418,7 +426,7 @@ def connect_wifi(cfg):
 
 
 def main():
-    global MONITOR, CFG, PIEZO_OUT, MPR, BME, LAST_HTTP_ERROR, HTTP_FAILURES
+    global MONITOR, CFG, PIEZO_OUT, MPR, BME, LAST_HTTP_ERROR, HTTP_FAILURES, NOTIFIER
     PIEZO_OUT = pwmio.PWMOut(PIEZO, frequency=4000, duty_cycle=0)
     CFG = load_settings()
     if CFG["calibration_stage"] != "ready":
@@ -427,6 +435,7 @@ def main():
 
     started = time.monotonic()
     MONITOR = Monitor(CFG, started)
+    NOTIFIER = Notifier(CFG)
     buzzer = Buzzer(PIEZO_OUT, CFG["alarm_repeat_s"])
     interval = CFG["sample_interval_s"]
     next_sample = started
@@ -511,6 +520,16 @@ def main():
                 stop_server()
                 # Give a broken socket a short recovery period, not a tight loop.
                 next_network = time.monotonic() + 10
+        NOTIFIER.observe(MONITOR.state)
+        if not wifi.radio.connected:
+            NOTIFIER.disconnect()
+        elif POOL is not None and not MONITOR.audible():
+            # Avoid disrupting audible patterns with synchronous HTTPS.
+            # Alarm events must still be sent while audible: use the gap
+            # between buzzer cycles below instead.
+            NOTIFIER.poll(time.monotonic(), True, POOL)
+        elif POOL is not None and buzzer.pwm.duty_cycle == 0 and buzzer.next_cycle - time.monotonic() > 5:
+            NOTIFIER.poll(time.monotonic(), True, POOL)
         time.sleep(0.05)
 
 
