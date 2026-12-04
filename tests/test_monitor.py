@@ -46,6 +46,16 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(d['sensor_offset_hpa'], 0.4)
         self.assertNotIn('last_reading_hpa', d)
 
+    def test_water_column_fields_and_absolute_threshold(self):
+        m = Monitor(config(minimum_suction_inh2o=1.0, hysteresis_inh2o=0.05))
+        sample(m, 0)
+        d = m.snapshot(0)
+        self.assertAlmostEqual(m.minimum_suction_hpa, 2.49089)
+        self.assertEqual(d['minimum_suction_inh2o'], 1.0)
+        self.assertEqual(d['recovery_suction_inh2o'], 1.05)
+        self.assertEqual(d['last_suction_inh2o'], 1.169)
+        self.assertEqual(d['baseline_suction_inh2o'], 1.169)
+
     def test_barometric_pressure_shift_cancels(self):
         m = Monitor(config(sensor_offset_hpa=0.6))
         for n, ambient in enumerate((955, 945, 935, 925, 910, 965)):
