@@ -5,6 +5,11 @@ Positive (ambient - pipe - offset) means suction. No radon concentration reading
 """
 import math
 
+HPA_PER_INH2O = 2.49089
+
+def inches(hpa):
+    return None if hpa is None else round(hpa / HPA_PER_INH2O, 3)
+
 STARTUP = "STARTUP"
 NORMAL = "NORMAL"
 PENDING = "LOW_SUCTION_PENDING"
@@ -42,6 +47,15 @@ def validate(settings):
         raise ConfigError("Baseline stage requires offset but no baseline")
     if stage == "ready" and (offset is None or baseline is None):
         raise ConfigError("Ready stage requires both calibration values")
+    if c.get("hysteresis_inh2o") is not None:
+        if not _number(c["hysteresis_inh2o"]):
+            raise ConfigError("Invalid hysteresis_inh2o")
+        c["hysteresis_hpa"] = c["hysteresis_inh2o"] * HPA_PER_INH2O
+    if c.get("minimum_suction_inh2o") is not None:
+        if not _number(c["minimum_suction_inh2o"]) or c["minimum_suction_inh2o"] <= 0:
+            raise ConfigError("Invalid minimum_suction_inh2o")
+        if baseline is not None:
+            c["alarm_loss_percent"] = 100 * (1 - c["minimum_suction_inh2o"] * HPA_PER_INH2O / baseline)
     specs = (
         ("sample_interval_s", 1, 60),
         ("average_window_s", 10, 3600),
@@ -77,6 +91,17 @@ def validate(settings):
         raise ConfigError("Invalid hostname")
     if not isinstance(c.get("ssid"), str) or not isinstance(c.get("wifi_pwd"), str):
         raise ConfigError("SSID and password must be strings")
+    if type(c.get("unifi_enabled", False)) is not bool:
+        raise ConfigError("unifi_enabled must be boolean")
+    if c.get("unifi_enabled"):
+        if not isinstance(c.get("unifi_api_key"), str) or not c["unifi_api_key"]:
+            raise ConfigError("Missing UniFi API key")
+        for event in ("low_suction", "sensor_fault", "recovery"):
+            url = c.get("unifi_" + event + "_url", "")
+            if not isinstance(url, str) or (url and not url.startswith("https://")):
+                raise ConfigError("UniFi webhook must use HTTPS")
+        if not c.get("unifi_low_suction_url"):
+            raise ConfigError("Missing low suction webhook URL")
     return c
 
 
@@ -229,6 +254,11 @@ class Monitor:
             return None if t is None else round(max(0, now - t), 1)
         return {
             "state": self.state,
+            "last_suction_inh2o": inches(self.last_suction_hpa),
+            "rolling_average_suction_inh2o": inches(self.average_suction_hpa),
+            "minimum_suction_inh2o": inches(self.minimum_suction_hpa),
+            "recovery_suction_inh2o": inches(self.recover_suction_hpa),
+            "baseline_suction_inh2o": inches(self.cfg["baseline_suction_hpa"]),
             "alarm_acknowledged": self.acknowledged,
             "sensor_healthy": self.state != FAULT,
             "last_ambient_hpa": None if self.last_ambient_hpa is None else round(self.last_ambient_hpa, 3),
