@@ -1,8 +1,12 @@
-# Radon Fan Monitor — v2.1 (two-sensor suction monitoring)
+# Radon Fan Monitor — v2.2 (water-column display and optional UniFi Protect alarms)
 
 A local, audible **radon-mitigation fan operation monitor** using a Raspberry Pi Pico W, an Adafruit MPRLS absolute-pressure sensor connected to the suction pipe, an Adafruit BME280 exposed to room air, and a piezo buzzer. The onboard web page is optional; **sampling and alarms do not depend on Wi-Fi, Adafruit IO, or Internet access**.
 
 > **This is not a radon detector or a certified safety instrument.** It cannot determine indoor radon concentration or prove that mitigation is effective. Pressure readings can be affected by sensor offset and drift. Maintain a conventional radon test program and check mitigation-system operation independently.
+
+## Upgrade from v2.1
+
+Copy `code.py`, `monitor.py`, and `unifi_notify.py` together. Retain your existing private settings.json and calibration. New settings are optional; see [UniFi configuration and acceptance tests](docs/UNIFI.md). The existing hPa JSON fields remain available; suction, baseline, average and thresholds now also have inH2O fields.
 
 ## How it works
 
